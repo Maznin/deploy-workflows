@@ -5,4 +5,4 @@ Roll out a new version one site at a time: salon-demo → svojsajt → toptrend 
 
 | Version | Date | Change | Used by |
 |---|---|---|---|
-| v1.0.0 | 2026-12-13 | First version: ssh-tar + atomic swap, pinned host key, deploy marker (environment, ref), optional npm build, exclude, extra_files, pattern cache clear, dry run, LiteSpeed purge | — (not tagged yet) |
+| v1.0.0 | 2026-12-13 | First version: ssh-tar + atomic swap, pinned host key, deploy marker (environment, ref), optional npm build, exclude, extra_files, pattern cache clear, dry run, LiteSpeed purge | salon-demo (2026-12-14) |
