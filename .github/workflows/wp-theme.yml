@@ -4,8 +4,14 @@ name: Deploy WordPress theme
 # The theme goes as a tar stream over SSH, is unpacked next to the live theme, swapped in atomically,
 # then caches are purged. The server needs ssh, tar and (for cache purges) WP-CLI; rsync is not needed.
 #
+# Two jobs on two separate machines:
+#   build  - checks out the repo, (optionally) runs npm, packs the theme. Has NO secrets and no environment,
+#            so code from npm packages never runs next to the SSH key.
+#   deploy - gets only the packed files (no checkout, no repo code runs), reads the environment's secrets,
+#            uploads and swaps.
+#
 # Call it with an EXACT version tag, never a moving tag or a branch:
-#   uses: Maznin/deploy-workflows/.github/workflows/wp-theme.yml@v1.0.0
+#   uses: Maznin/deploy-workflows/.github/workflows/wp-theme.yml@v1.1.0
 #   secrets: inherit
 #
 # Secrets (repo or environment level, same names everywhere):
@@ -19,7 +25,7 @@ on:
         type: string
         required: true
       environment:
-        description: GitHub environment (its secrets are read by this job)
+        description: GitHub environment (its secrets are read by the deploy job)
         type: string
         default: Production
       extra_files:
@@ -43,56 +49,40 @@ on:
         type: boolean
         default: false
       ref:
-        description: Branch, tag or commit to deploy (empty = the commit that triggered the run). Used for rollback.
+        description: Branch, tag or commit to deploy (empty = the commit that triggered the run). Must be on one
+          of the repo's own branches. Used for rollback.
         type: string
         default: ''
 
 permissions:
   contents: read
 
-jobs:
-  deploy:
-    name: ${{ inputs.dry_run && 'Dry run' || 'Deploy' }} ${{ inputs.theme }} → ${{ inputs.environment }}
-    runs-on: ubuntu-latest
-    # Set here, not in the caller: a calling job can't use `environment:`, and this is what makes the
-    # environment's secrets (and its protection rules) apply. Callers pass `secrets: inherit`.
-    environment: ${{ inputs.environment }}
-    timeout-minutes: 15
-    # One deploy at a time per repo + environment; a running deploy is never cancelled.
-    concurrency:
-      group: wp-theme-${{ github.repository }}-${{ inputs.environment }}
-      cancel-in-progress: false
-    env:
-      THEME: ${{ inputs.theme }}
-      THEME_DIR: wp-content/themes/${{ inputs.theme }}
-      DRY_RUN: ${{ inputs.dry_run }}
+env:
+  THEME: ${{ inputs.theme }}
+  THEME_DIR: wp-content/themes/${{ inputs.theme }}
+  DEPLOY_ENV: ${{ inputs.environment }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  REF_INPUT: ${{ inputs.ref }}
 
+jobs:
+  build:
+    name: Build ${{ inputs.theme }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.marker.outputs.sha }}
     steps:
-      - name: Check inputs and secrets
+      - name: Check inputs
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-          WP_PATH: ${{ secrets.WP_PATH }}
           EXTRA_FILES: ${{ inputs.extra_files }}
           EXCLUDE: ${{ inputs.exclude }}
         run: |
-          missing=""
-          for s in SSH_PRIVATE_KEY SSH_KNOWN_HOSTS SSH_HOST SSH_USER WP_PATH; do
-            [ -n "${!s}" ] || missing="$missing $s"
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::Missing secrets for environment '${{ inputs.environment }}':$missing (did the caller pass 'secrets: inherit'?)"
-            exit 1
-          fi
-          # Paths go into remote shell commands inside single quotes: allow only safe characters.
-          safe='^[A-Za-z0-9._/-]+$'
-          [[ "$THEME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Bad theme name: $THEME"; exit 1; }
-          [[ "$WP_PATH" =~ $safe ]] || { echo "::error::WP_PATH has characters this workflow does not allow"; exit 1; }
+          # These values go into server commands inside single quotes: allow only safe characters.
+          [[ "$THEME" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || { echo "::error::Bad theme name: $THEME"; exit 1; }
+          [[ "$DEPLOY_ENV" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::Bad environment name: $DEPLOY_ENV"; exit 1; }
           while IFS= read -r f; do
             [ -z "$f" ] && continue
-            [[ "$f" =~ $safe && "$f" != *..* && "$f" != /* ]] || { echo "::error::Bad extra_files entry: $f"; exit 1; }
+            [[ "$f" =~ ^[A-Za-z0-9._/-]+$ && "$f" != *..* && "$f" != /* ]] || { echo "::error::Bad extra_files entry: $f"; exit 1; }
           done <<< "$EXTRA_FILES"
           while IFS= read -r f; do
             [ -z "$f" ] && continue
@@ -100,9 +90,21 @@ jobs:
           done <<< "$EXCLUDE"
 
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+          fetch-depth: 0  # full history, to check the commit is on one of the repo's branches
+          persist-credentials: false
+
+      - name: Check the commit is on a branch of this repo
+        run: |
+          # Refuses e.g. refs/pull/N/head (code from a fork's pull request) or a commit no branch contains.
+          branches="$(git branch -r --contains HEAD | grep -v -- '->' || true)"
+          if [ -z "$branches" ]; then
+            echo "::error::Commit $(git rev-parse --short HEAD) is not on any branch of this repo; refusing to deploy it"
+            exit 1
+          fi
+          echo "Commit $(git rev-parse --short HEAD) is on:" $branches
 
       - name: Check that the theme and extra files exist
         env:
@@ -127,7 +129,7 @@ jobs:
 
       - name: Set up Node.js
         if: inputs.build
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           cache: npm
@@ -139,6 +141,95 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Write deploy marker
+        id: marker
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # Public on the live site: no repo name or run URL here.
+          cat > "$THEME_DIR/deploy-info.txt" <<INFO
+          environment=${DEPLOY_ENV}
+          ref=${REF_INPUT:-$GITHUB_REF_NAME}
+          commit_sha=${sha}
+          run_number=${GITHUB_RUN_NUMBER}
+          deployed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          INFO
+          cat "$THEME_DIR/deploy-info.txt"
+
+      - name: Package theme and extra files
+        env:
+          EXCLUDE: ${{ inputs.exclude }}
+          EXTRA_FILES: ${{ inputs.extra_files }}
+        run: |
+          out="$RUNNER_TEMP/payload"
+          mkdir -p "$out/extra"
+          args=(--exclude=./.git --exclude=./node_modules)
+          while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            p="${p#./}"; p="${p%/}"
+            args+=("--exclude=./$p")
+          done <<< "$EXCLUDE"
+          tar -czf "$out/theme.tgz" --anchored "${args[@]}" -C "$THEME_DIR" .
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            mkdir -p "$out/extra/$(dirname "$f")"
+            cp "$f" "$out/extra/$f"
+          done <<< "$EXTRA_FILES"
+          printf '%s\n' "$EXTRA_FILES" > "$out/extra-files.txt"
+          echo "Files: $(tar -tzf "$out/theme.tgz" | grep -vc '/$')  Size: $(du -h "$out/theme.tgz" | cut -f1)"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::group::Files that would be sent"
+            tar -tzf "$out/theme.tgz" | grep -v '/$' | sort
+            echo "::endgroup::"
+          fi
+
+      - name: Hand the package to the deploy job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-payload
+          path: ${{ runner.temp }}/payload
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: true  # extra files like .htaccess must not be dropped
+
+  deploy:
+    name: ${{ inputs.dry_run && 'Dry run' || 'Deploy' }} ${{ inputs.theme }} → ${{ inputs.environment }}
+    needs: build
+    runs-on: ubuntu-latest
+    # Set here, not in the caller: a calling job can't use `environment:`, and this is what makes the
+    # environment's secrets (and its protection rules) apply. Callers pass `secrets: inherit`.
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    # One deploy at a time per repo + environment; a running deploy is never cancelled.
+    concurrency:
+      group: wp-theme-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Check secrets
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          WP_PATH: ${{ secrets.WP_PATH }}
+        run: |
+          missing=""
+          for s in SSH_PRIVATE_KEY SSH_KNOWN_HOSTS SSH_HOST SSH_USER WP_PATH; do
+            [ -n "${!s}" ] || missing="$missing $s"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets for environment '$DEPLOY_ENV':$missing (did the caller pass 'secrets: inherit'?)"
+            exit 1
+          fi
+          [[ "$WP_PATH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::WP_PATH has characters this workflow does not allow"; exit 1; }
+
+      - name: Get the package from the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deploy-payload
+          path: ${{ runner.temp }}/payload
 
       - name: Set up SSH (pinned host key)
         env:
@@ -177,43 +268,11 @@ jobs:
             if command -v wp >/dev/null; then echo \"wp: \$(wp --version --path='$WP_PATH' 2>/dev/null || echo found)\"; else echo 'wp: not found (cache purges will be skipped)'; fi
             echo 'Server checks passed'"
 
-      - name: Write deploy marker
-        env:
-          REF_INPUT: ${{ inputs.ref }}
-        run: |
-          cat > "$THEME_DIR/deploy-info.txt" <<INFO
-          environment=${{ inputs.environment }}
-          ref=${REF_INPUT:-$GITHUB_REF_NAME}
-          commit_sha=$(git rev-parse HEAD)
-          run_number=${GITHUB_RUN_NUMBER}
-          run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          deployed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-          INFO
-          cat "$THEME_DIR/deploy-info.txt"
-
-      - name: Package theme
-        env:
-          EXCLUDE: ${{ inputs.exclude }}
-        run: |
-          args=(--exclude=./.git --exclude=./node_modules)
-          while IFS= read -r p; do
-            [ -z "$p" ] && continue
-            p="${p#./}"; p="${p%/}"
-            args+=("--exclude=./$p")
-          done <<< "$EXCLUDE"
-          tar -czf "$RUNNER_TEMP/theme.tgz" --anchored "${args[@]}" -C "$THEME_DIR" .
-          echo "Files: $(tar -tzf "$RUNNER_TEMP/theme.tgz" | grep -vc '/$')  Size: $(du -h "$RUNNER_TEMP/theme.tgz" | cut -f1)"
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "::group::Files that would be sent"
-            tar -tzf "$RUNNER_TEMP/theme.tgz" | grep -v '/$' | sort
-            echo "::endgroup::"
-          fi
-
       - name: Upload extra files
         if: inputs.extra_files != ''
         env:
           WP_PATH: ${{ secrets.WP_PATH }}
-          EXTRA_FILES: ${{ inputs.extra_files }}
+        working-directory: ${{ runner.temp }}/payload/extra
         run: |
           while IFS= read -r f; do
             [ -z "$f" ] && continue
@@ -224,7 +283,7 @@ jobs:
               cat > '$dest.new'
               mv '$dest.new' '$dest'
               echo 'Uploaded $f'" < "$f"
-          done <<< "$EXTRA_FILES"
+          done < ../extra-files.txt
 
       - name: Upload and swap theme
         if: ${{ !inputs.dry_run }}
@@ -233,16 +292,20 @@ jobs:
         run: |
           THEMES_DIR="$WP_PATH/wp-content/themes"
           # The new theme is unpacked next to the live one and swapped in with two renames.
-          # The old copy is removed at once, so WordPress never lists a second theme.
+          # If the second rename fails, the old theme is put back. The old copy is then removed at once,
+          # so WordPress never lists a second theme.
           ssh server "set -eu
             cd '$THEMES_DIR'
             rm -rf '$THEME.new' '$THEME.old'
             mkdir '$THEME.new'
             tar -xzf - -C '$THEME.new'
             if [ -d '$THEME' ]; then mv '$THEME' '$THEME.old'; fi
-            mv '$THEME.new' '$THEME'
+            if ! mv '$THEME.new' '$THEME'; then
+              if [ -d '$THEME.old' ] && [ ! -e '$THEME' ]; then mv '$THEME.old' '$THEME'; fi
+              echo 'Swap failed; the old theme was put back'; exit 1
+            fi
             rm -rf '$THEME.old'
-            echo 'Theme deployed to $THEMES_DIR/$THEME'" < "$RUNNER_TEMP/theme.tgz"
+            echo 'Theme deployed to $THEMES_DIR/$THEME'" < "$RUNNER_TEMP/payload/theme.tgz"
 
       # WP caches the list of pattern files per theme version, so new patterns would not render until cleared.
       - name: Clear theme pattern cache
@@ -263,9 +326,11 @@ jobs:
       - name: Summary
         if: always()
         env:
-          REF_INPUT: ${{ inputs.ref }}
+          SHA: ${{ needs.build.outputs.sha }}
+          STATUS: ${{ job.status }}
         run: |
+          if [ "$DRY_RUN" = "true" ]; then kind="Dry run"; else kind="Deploy"; fi
           {
-            echo "### ${{ inputs.dry_run && 'Dry run' || 'Deploy' }}: \`${THEME}\` → ${{ inputs.environment }} (${{ job.status }})"
-            echo "Ref: \`${REF_INPUT:-$GITHUB_REF_NAME}\` · commit \`$(git rev-parse --short HEAD 2>/dev/null || echo ?)\`"
+            echo "### $kind: \`${THEME}\` → ${DEPLOY_ENV} (${STATUS})"
+            echo "Ref: \`${REF_INPUT:-$GITHUB_REF_NAME}\` · commit \`${SHA:0:7}\`"
           } >> "$GITHUB_STEP_SUMMARY"
