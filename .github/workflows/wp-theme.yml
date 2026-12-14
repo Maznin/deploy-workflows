@@ -1,0 +1,271 @@
+name: Deploy WordPress theme
+
+# Shared deploy for Marko's WordPress sites (svojsajt method).
+# The theme goes as a tar stream over SSH, is unpacked next to the live theme, swapped in atomically,
+# then caches are purged. The server needs ssh, tar and (for cache purges) WP-CLI; rsync is not needed.
+#
+# Call it with an EXACT version tag, never a moving tag or a branch:
+#   uses: Maznin/deploy-workflows/.github/workflows/wp-theme.yml@v1.0.0
+#   secrets: inherit
+#
+# Secrets (repo or environment level, same names everywhere):
+#   SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS, SSH_HOST, SSH_PORT, SSH_USER, WP_PATH (WordPress root, not the theme path)
+
+on:
+  workflow_call:
+    inputs:
+      theme:
+        description: Folder name under wp-content/themes/
+        type: string
+        required: true
+      environment:
+        description: GitHub environment (its secrets are read by this job)
+        type: string
+        default: Production
+      extra_files:
+        description: Newline list of repo paths to upload too (each written to .new, then renamed into place)
+        type: string
+        default: ''
+      build:
+        description: Run npm ci && npm run build in the theme (Node from the theme's or repo's .nvmrc, else 20)
+        type: boolean
+        default: false
+      exclude:
+        description: Newline list of paths, relative to the theme, left out of the upload
+        type: string
+        default: README.md
+      clear_pattern_cache:
+        description: Clear the theme's block pattern cache after the swap (block themes with new patterns)
+        type: boolean
+        default: false
+      dry_run:
+        description: Check SSH, tar, wp and WP_PATH on the server and list what would be sent; upload nothing
+        type: boolean
+        default: false
+      ref:
+        description: Branch, tag or commit to deploy (empty = the commit that triggered the run). Used for rollback.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: ${{ inputs.dry_run && 'Dry run' || 'Deploy' }} ${{ inputs.theme }} → ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    # Set here, not in the caller: a calling job can't use `environment:`, and this is what makes the
+    # environment's secrets (and its protection rules) apply. Callers pass `secrets: inherit`.
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    # One deploy at a time per repo + environment; a running deploy is never cancelled.
+    concurrency:
+      group: wp-theme-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      THEME: ${{ inputs.theme }}
+      THEME_DIR: wp-content/themes/${{ inputs.theme }}
+      DRY_RUN: ${{ inputs.dry_run }}
+
+    steps:
+      - name: Check inputs and secrets
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          WP_PATH: ${{ secrets.WP_PATH }}
+          EXTRA_FILES: ${{ inputs.extra_files }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          missing=""
+          for s in SSH_PRIVATE_KEY SSH_KNOWN_HOSTS SSH_HOST SSH_USER WP_PATH; do
+            [ -n "${!s}" ] || missing="$missing $s"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets for environment '${{ inputs.environment }}':$missing (did the caller pass 'secrets: inherit'?)"
+            exit 1
+          fi
+          # Paths go into remote shell commands inside single quotes: allow only safe characters.
+          safe='^[A-Za-z0-9._/-]+$'
+          [[ "$THEME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Bad theme name: $THEME"; exit 1; }
+          [[ "$WP_PATH" =~ $safe ]] || { echo "::error::WP_PATH has characters this workflow does not allow"; exit 1; }
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [[ "$f" =~ $safe && "$f" != *..* && "$f" != /* ]] || { echo "::error::Bad extra_files entry: $f"; exit 1; }
+          done <<< "$EXTRA_FILES"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [[ "$f" =~ ^[A-Za-z0-9._/*-]+$ ]] || { echo "::error::Bad exclude entry: $f"; exit 1; }
+          done <<< "$EXCLUDE"
+
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Check that the theme and extra files exist
+        env:
+          EXTRA_FILES: ${{ inputs.extra_files }}
+        run: |
+          [ -f "$THEME_DIR/style.css" ] || { echo "::error::$THEME_DIR/style.css not found at this ref"; exit 1; }
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [ -f "$f" ] || { echo "::error::extra file not found: $f"; exit 1; }
+          done <<< "$EXTRA_FILES"
+
+      - name: Pick Node version
+        id: node
+        if: inputs.build
+        run: |
+          v=20
+          for f in "$THEME_DIR/.nvmrc" .nvmrc; do
+            if [ -f "$f" ]; then v="$(tr -d '[:space:]' < "$f")"; break; fi
+          done
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Node $v"
+
+      - name: Set up Node.js
+        if: inputs.build
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          cache: npm
+          cache-dependency-path: ${{ env.THEME_DIR }}/package-lock.json
+
+      - name: Build theme assets
+        if: inputs.build
+        working-directory: ${{ env.THEME_DIR }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up SSH (pinned host key)
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Never ssh-keyscan: only the host key stored in SSH_KNOWN_HOSTS is trusted.
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CFG
+          Host server
+            HostName $SSH_HOST
+            Port ${SSH_PORT:-22}
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 20
+          CFG
+
+      - name: Check the server
+        env:
+          WP_PATH: ${{ secrets.WP_PATH }}
+        run: |
+          ssh server "set -eu
+            command -v tar >/dev/null || { echo 'tar is not available on the server'; exit 1; }
+            test -f '$WP_PATH/wp-config.php' || test -f '$WP_PATH/../wp-config.php' || { echo 'No wp-config.php at WP_PATH: $WP_PATH'; exit 1; }
+            test -d '$WP_PATH/wp-content/themes' || { echo 'No wp-content/themes under WP_PATH: $WP_PATH'; exit 1; }
+            test -w '$WP_PATH/wp-content/themes' || { echo 'wp-content/themes is not writable'; exit 1; }
+            if command -v wp >/dev/null; then echo \"wp: \$(wp --version --path='$WP_PATH' 2>/dev/null || echo found)\"; else echo 'wp: not found (cache purges will be skipped)'; fi
+            echo 'Server checks passed'"
+
+      - name: Write deploy marker
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+        run: |
+          cat > "$THEME_DIR/deploy-info.txt" <<INFO
+          environment=${{ inputs.environment }}
+          ref=${REF_INPUT:-$GITHUB_REF_NAME}
+          commit_sha=$(git rev-parse HEAD)
+          run_number=${GITHUB_RUN_NUMBER}
+          run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          deployed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          INFO
+          cat "$THEME_DIR/deploy-info.txt"
+
+      - name: Package theme
+        env:
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          args=(--exclude=./.git --exclude=./node_modules)
+          while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            p="${p#./}"; p="${p%/}"
+            args+=("--exclude=./$p")
+          done <<< "$EXCLUDE"
+          tar -czf "$RUNNER_TEMP/theme.tgz" --anchored "${args[@]}" -C "$THEME_DIR" .
+          echo "Files: $(tar -tzf "$RUNNER_TEMP/theme.tgz" | grep -vc '/$')  Size: $(du -h "$RUNNER_TEMP/theme.tgz" | cut -f1)"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::group::Files that would be sent"
+            tar -tzf "$RUNNER_TEMP/theme.tgz" | grep -v '/$' | sort
+            echo "::endgroup::"
+          fi
+
+      - name: Upload extra files
+        if: inputs.extra_files != ''
+        env:
+          WP_PATH: ${{ secrets.WP_PATH }}
+          EXTRA_FILES: ${{ inputs.extra_files }}
+        run: |
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if [ "$DRY_RUN" = "true" ]; then echo "Would upload $f"; continue; fi
+            dest="$WP_PATH/$f"
+            ssh server "set -eu
+              mkdir -p \"\$(dirname '$dest')\"
+              cat > '$dest.new'
+              mv '$dest.new' '$dest'
+              echo 'Uploaded $f'" < "$f"
+          done <<< "$EXTRA_FILES"
+
+      - name: Upload and swap theme
+        if: ${{ !inputs.dry_run }}
+        env:
+          WP_PATH: ${{ secrets.WP_PATH }}
+        run: |
+          THEMES_DIR="$WP_PATH/wp-content/themes"
+          # The new theme is unpacked next to the live one and swapped in with two renames.
+          # The old copy is removed at once, so WordPress never lists a second theme.
+          ssh server "set -eu
+            cd '$THEMES_DIR'
+            rm -rf '$THEME.new' '$THEME.old'
+            mkdir '$THEME.new'
+            tar -xzf - -C '$THEME.new'
+            if [ -d '$THEME' ]; then mv '$THEME' '$THEME.old'; fi
+            mv '$THEME.new' '$THEME'
+            rm -rf '$THEME.old'
+            echo 'Theme deployed to $THEMES_DIR/$THEME'" < "$RUNNER_TEMP/theme.tgz"
+
+      # WP caches the list of pattern files per theme version, so new patterns would not render until cleared.
+      - name: Clear theme pattern cache
+        if: ${{ !inputs.dry_run && inputs.clear_pattern_cache }}
+        env:
+          WP_PATH: ${{ secrets.WP_PATH }}
+        run: |
+          ssh server "wp eval 'wp_get_theme()->delete_pattern_cache();' --path='$WP_PATH' && echo 'Pattern cache cleared'"
+
+      - name: Purge LiteSpeed Cache
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        env:
+          WP_PATH: ${{ secrets.WP_PATH }}
+        run: |
+          ssh server "wp litespeed-purge all --path='$WP_PATH' --quiet && echo 'LiteSpeed Cache purged' || echo 'Cache purge skipped (WP-CLI or plugin not available)'"
+
+      - name: Summary
+        if: always()
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+        run: |
+          {
+            echo "### ${{ inputs.dry_run && 'Dry run' || 'Deploy' }}: \`${THEME}\` → ${{ inputs.environment }} (${{ job.status }})"
+            echo "Ref: \`${REF_INPUT:-$GITHUB_REF_NAME}\` · commit \`$(git rev-parse --short HEAD 2>/dev/null || echo ?)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
